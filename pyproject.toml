@@ -16,7 +16,6 @@ test = ["pytest>=8", "pytest-asyncio>=0.24"]
 
 [project.scripts]
 mcp-alza = "alza_gateway.server:main"
-mcp-alza-auth = "alza_gateway.auth_cli:main"
 
 [build-system]
 requires = ["hatchling"]

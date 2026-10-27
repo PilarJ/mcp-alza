@@ -18,7 +18,7 @@ name — those stay in the Alza app, where you do them by hand.
 | Catalog: search, product detail, reviews, comparison, alternatives, deals, categories, pickup points | Placing, paying or cancelling an order |
 | Basket: view, add, coupons, gifts, services, pickup point, checkout preview | Account changes: password, 2FA, e-mail, phone, addresses, account deletion |
 | Shopping lists | Reviews, discussion posts, feedback (published under your name) |
-| Price and stock watchdogs ("Hlídací pes") | Signing in to another account (`auth_start` / `auth_exchange`) |
+| Price and stock watchdogs ("Hlídací pes") | Signing in to another account (`auth_start` / `auth_exchange`; only the gateway's own `/alza/login` page calls them) |
 | Order and claim history (read-only) | `set_toolset`, the raw `mobile_read` escape hatch |
 | PC builder | GDPR export, country / ISIC changes, chat |
 
@@ -31,7 +31,9 @@ It is enforced twice:
    `ALZA_MUTATION_ACTIONS_ALLOW` (added in the
    [PilarJ fork](https://github.com/PilarJ/alza-mcp-community/tree/pilarj/allowlist)):
    other tools are removed, not just hidden, and other mutations never get the
-   one-time confirmation token every guarded write needs.
+   one-time confirmation token every guarded write needs. The one exception is
+   `auth_start` / `auth_exchange`: the Alza server keeps them for the gateway's
+   sign-in page, so for those two the gateway's filter is the only layer.
 
 Either layer alone is enough; both together survive a bug in one of them.
 
@@ -63,15 +65,16 @@ and the app requests the `user` scope only. Your `login` is compared against
 1. **GitHub OAuth app** (Settings → Developer settings → OAuth Apps), callback
    URL `<BASE_URL>/auth/callback`.
 2. **Configure and start** the container (see below), with `/data` on a volume.
-3. **Sign in to Alza once:**
-   ```bash
-   docker compose run --rm -it alza mcp-alza-auth
-   docker compose restart alza
-   ```
-   It prints an Alza sign-in link. Sign in in your browser; the page ends on an
-   `alza://identity?code=…` address (the browser cannot open it — that is
-   expected). Paste that address back. Your password never reaches the server;
-   the tokens land in `/data/tokens.json` and are refreshed automatically.
+3. **Sign in to Alza once** at `<BASE_URL>/alza/login?token=<SETUP_TOKEN>`.
+   Before you click the sign-in link, open the browser's developer tools
+   (Chrome: Network, with *Preserve log*). Sign in to Alza; the page ends on an
+   `alza://identity?code=…` address the browser cannot open — that is
+   expected. Copy it from the Console error or from the last redirect's
+   `Location` header, paste it into the form, and submit. Your password goes
+   to Alza only. The running Alza server exchanges the code (over the same
+   transport as its other account requests) and, with `ALZA_PERSIST_SIGNIN=1`,
+   which the gateway sets, writes the tokens to `/data/tokens.json` and keeps
+   them refreshed.
 4. **Add the connector** in claude.ai: Settings → Connectors → Add custom
    connector → `<BASE_URL>/mcp`.
 
@@ -86,6 +89,7 @@ Without step 3 the catalog works and the basket, watchdogs and orders do not;
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | The GitHub OAuth app. |
 | `ALLOWED_GITHUB_LOGINS` | Comma-separated GitHub logins allowed in. |
 | `JWT_SIGNING_KEY` | Stable key for the tokens issued to clients; without it every restart signs them out. `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
+| `SETUP_TOKEN` | Guards `/alza/login`. Any long random string; empty disables the page. |
 | `ALZA_BASE_URL` | Storefront, default `https://www.alza.cz`. |
 | `ALZA_PROXY_URL` | Optional proxy for Alza traffic, if Cloudflare challenges the host's IP. |
 | `DATA_DIR` | Default `/data`: `tokens.json` (Alza) and `fastmcp/` (client registrations). |

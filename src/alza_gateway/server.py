@@ -10,7 +10,7 @@ from fastmcp.client.transports import StdioTransport
 from fastmcp.server import create_proxy
 from fastmcp.server.auth.providers.github import GitHubProvider
 
-from . import policy
+from . import login, policy
 from .middleware import GitHubAllowlistMiddleware, ToolPolicyMiddleware
 from .settings import Settings, load_settings
 
@@ -18,7 +18,10 @@ logger = logging.getLogger(__name__)
 
 # Passed through to the Alza server; the stdio transport otherwise hands the
 # child only a minimal default environment.
-PASSTHROUGH_ENV = ("PATH", "HOME", "LANG", "TZ", "PLAYWRIGHT_BROWSERS_PATH", "ALZA_CF_PYTHON", "ALZA_LOG_LEVEL", "ALZA_PROXY_URL")
+PASSTHROUGH_ENV = (
+    "PATH", "HOME", "LANG", "TZ", "PLAYWRIGHT_BROWSERS_PATH",
+    "ALZA_CF_PYTHON", "ALZA_LOG_LEVEL", "ALZA_PROXY_URL", "ALZA_OAUTH_AUTHORITY",
+)
 
 
 def alza_env(settings: Settings) -> dict[str, str]:
@@ -26,8 +29,10 @@ def alza_env(settings: Settings) -> dict[str, str]:
     env.update(
         ALZA_BASE_URL=settings.alza_base_url,
         ALZA_TOKEN_FILE=str(settings.token_path),
-        ALZA_TOOLS_ALLOW=",".join(sorted(policy.ALLOWED_TOOLS)),
+        ALZA_TOOLS_ALLOW=",".join(sorted(policy.ALLOWED_TOOLS | policy.GATEWAY_ONLY_TOOLS)),
         ALZA_MUTATION_ACTIONS_ALLOW=",".join(sorted(policy.ALLOWED_MUTATION_ACTIONS)),
+        # A sign-in at /alza/login is written to the token store.
+        ALZA_PERSIST_SIGNIN="1",
         ALZA_MCP_SKIP_INSTALL="1",
     )
     return env
@@ -64,6 +69,7 @@ def build_server(settings: Settings, alza: Client):
     mcp = create_proxy(alza, name="alza", auth=auth)
     mcp.add_middleware(GitHubAllowlistMiddleware(settings.allowed_github_logins))
     mcp.add_middleware(ToolPolicyMiddleware())
+    login.register(mcp, alza, settings)
     return mcp
 
 
@@ -91,8 +97,9 @@ def main() -> None:
         )
     if not settings.token_path.exists():
         logger.warning(
-            "No Alza sign-in at %s: catalog tools work, the basket and orders do not. Run `make auth-alza`.",
+            "No Alza sign-in at %s: catalog tools work, the basket and orders do not. Sign in at %s/alza/login?token=<SETUP_TOKEN>.",
             settings.token_path,
+            settings.base_url,
         )
 
     asyncio.run(serve(settings))

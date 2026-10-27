@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     # every client out.
     jwt_signing_key: str | None = Field(default=None, alias="JWT_SIGNING_KEY")
 
+    # Guards the one-time /alza/login sign-in page. Empty disables the page.
+    setup_token: str = Field(default="", alias="SETUP_TOKEN")
+
     # --- The Alza MCP server, run as a child process over stdio. ---
     alza_command: str = Field(default="node", alias="ALZA_COMMAND")
     alza_entrypoint: str = Field(default="/opt/alza/dist/index.js", alias="ALZA_ENTRYPOINT")
@@ -50,7 +53,7 @@ class Settings(BaseSettings):
 
     @property
     def token_path(self) -> Path:
-        """Alza OAuth tokens, written by `mcp-alza-auth` and refreshed by the server."""
+        """Alza OAuth tokens, written at /alza/login and refreshed by the server."""
         return self.data_dir / "tokens.json"
 
 

@@ -58,6 +58,11 @@ ALLOWED_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+# Sign-in, for the gateway's own /alza/login page (login.py), which calls them
+# on its backend session. The Alza server keeps them; agents never see them,
+# because the gateway's filter uses ALLOWED_TOOLS alone.
+GATEWAY_ONLY_TOOLS: frozenset[str] = frozenset({"auth_start", "auth_exchange"})
+
 # `prepare_mutation` actions, i.e. which writes can get a confirmation token.
 # `mutate_list` executes the low-risk ones; left out of it on purpose:
 # send_feedback, submit_discussion and rate_discussion (they publish under the
