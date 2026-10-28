@@ -29,7 +29,7 @@ It is enforced twice:
    and for `mutate_list` / `prepare_mutation` also any `action` outside it.
 2. **The Alza server** gets the same lists as `ALZA_TOOLS_ALLOW` and
    `ALZA_MUTATION_ACTIONS_ALLOW` (added in the
-   [PilarJ fork](https://github.com/PilarJ/alza-mcp-community/tree/pilarj/allowlist)):
+   alza-mcp-community ≥ 0.6.0):
    other tools are removed, not just hidden, and other mutations never get the
    one-time confirmation token every guarded write needs. The one exception is
    `auth_start` / `auth_exchange`: the Alza server keeps them for the gateway's
@@ -103,8 +103,9 @@ Give the container `shm_size: 512m`; Chromium crashes with Docker's default
   browser that reads the catalog (`search_products` then reports a Cloudflare
   challenge, not an empty result). The account stack goes through the curl_cffi
   sidecar and is rarely affected. If it persists, set `ALZA_PROXY_URL`.
-- **Building from a local fork checkout:** the image clones `ALZA_REPO` at
-  `ALZA_REF` (build args).
+- **Upstream version:** the image clones `ALZA_REPO` at `ALZA_REF` (build
+  args), pinned to a release tag. Raise it deliberately after reading the
+  upstream changelog.
 
 ## Tests
 

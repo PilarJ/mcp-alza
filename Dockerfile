@@ -1,8 +1,9 @@
-# alza-mcp-community, from the fork that adds the tool allowlist
-# (ALZA_TOOLS_ALLOW / ALZA_MUTATION_ACTIONS_ALLOW).
+# alza-mcp-community. Pinned to a release tag (needs >= v0.6.0 for
+# ALZA_TOOLS_ALLOW, ALZA_MUTATION_ACTIONS_ALLOW and ALZA_PERSIST_SIGNIN), so a
+# new upstream commit reaches the server only when this line changes.
 FROM node:22-bookworm-slim AS alza
-ARG ALZA_REPO=https://github.com/PilarJ/alza-mcp-community.git
-ARG ALZA_REF=pilarj/allowlist
+ARG ALZA_REPO=https://github.com/lukabudik/alza-mcp-community.git
+ARG ALZA_REF=v0.6.0
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
