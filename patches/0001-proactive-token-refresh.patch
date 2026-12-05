@@ -1,5 +1,5 @@
 diff --git a/src/infra/mobile-api.ts b/src/infra/mobile-api.ts
-index 5e993e8..4243e98 100644
+index 5e993e8..08ea30d 100644
 --- a/src/infra/mobile-api.ts
 +++ b/src/infra/mobile-api.ts
 @@ -48,6 +48,13 @@ export interface MobileApiOptions {
@@ -16,10 +16,14 @@ index 5e993e8..4243e98 100644
  }
  
  /** fetch-shaped transport (the sidecar adapter satisfies this). */
-@@ -114,6 +121,13 @@ export class MobileApi {
+@@ -114,6 +121,17 @@ export class MobileApi {
    /** Token store the current tokens came from; refreshed tokens are written back here. */
    private tokenFile?: string;
    private persistQueue: Promise<void> = Promise.resolve();
++  /** Bumped by every sign-in. A refresh remembers the value it started with and, if it
++   * changed while the request was in flight, drops its result: it belongs to a session
++   * that has been replaced (possibly by another account) and must not touch memory or the store. */
++  private sessionGeneration = 0;
 +  private readonly autoRefresh: boolean;
 +  private refreshTimer?: NodeJS.Timeout;
 +  /** Epoch ms the loaded access token was issued; the 80 % point is measured from here. */
@@ -30,7 +34,7 @@ index 5e993e8..4243e98 100644
    private pendingOAuth?: OAuthStart;
    private pendingCodeVerifier?: string;
    private oidc?: OidcDiscovery;
-@@ -152,6 +166,42 @@ export class MobileApi {
+@@ -152,6 +170,43 @@ export class MobileApi {
      }
      if (stored?.refresh_token) this.refreshToken = stored.refresh_token;
      if (loaded && (stored?.access_token || stored?.refresh_token)) this.tokenFile = loaded.file;
@@ -65,15 +69,16 @@ index 5e993e8..4243e98 100644
 +    if (this.lastRefreshError?.kind === "error") this.scheduleRefresh(REFRESH_RETRY_MS);
 +  }
 +
-+  private async recordRefreshFailure(kind: StoredRefreshError["kind"], status: number | undefined, reason: string): Promise<void> {
++  private async recordRefreshFailure(generation: number, kind: StoredRefreshError["kind"], status: number | undefined, reason: string): Promise<void> {
 +    // `reason` is an OAuth error code or a transport error text; never a token.
 +    log.error("mobile-api: Alza token refresh failed", { kind, status, reason: reason.slice(0, 200), proxy: proxyConfigured() ? "set" : "not set" });
++    if (generation !== this.sessionGeneration) return; // the failed session is gone; its error is not the new one's
 +    this.lastRefreshError = { at: new Date().toISOString(), kind, ...(status !== undefined ? { status } : {}) };
 +    await this.persistTokens(undefined, this.lastRefreshError, false);
    }
  
    /** Read an OAuth token stored by `scripts/alza-auth-login*` (ALZA_TOKEN_FILE, default ~/.alza-mcp/tokens.json).
-@@ -176,22 +226,26 @@ export class MobileApi {
+@@ -176,22 +231,29 @@ export class MobileApi {
     * IdP rotates it). Atomic: a temp file created 0600 in the same directory is
     * renamed over the store. Other fields in the store (scope, token_type, …) are
     * kept. Failures are logged, never thrown — the in-memory session still works. */
@@ -82,6 +87,7 @@ index 5e993e8..4243e98 100644
      const file = this.tokenFile;
      if (!file || !this.accessToken) return Promise.resolve();
 -    const update: StoredTokens = {
++    const generation = this.sessionGeneration;
 +    // `last_refresh_error` (cleared by a successful refresh) and `expires_at` let a
 +    // supervisor, e.g. a health endpoint, read the session state from the store alone.
 +    const update: StoredTokens = tokensChanged ? {
@@ -93,6 +99,8 @@ index 5e993e8..4243e98 100644
 -    };
 +    } : {};
      const write = async () => {
++      // A sign-in since this write was queued replaced the session it carries.
++      if (generation !== this.sessionGeneration) return;
        let existing: Record<string, unknown> = {};
        try {
          const parsed = JSON.parse(await readFile(file, "utf8")) as unknown;
@@ -104,7 +112,7 @@ index 5e993e8..4243e98 100644
        await mkdir(dirname(file), { recursive: true, mode: 0o700 });
        const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
        try {
-@@ -246,6 +300,7 @@ export class MobileApi {
+@@ -246,6 +308,7 @@ export class MobileApi {
  
    async discovery(): Promise<OidcDiscovery> {
      if (this.oidc) return this.oidc;
@@ -112,7 +120,7 @@ index 5e993e8..4243e98 100644
      const authority = process.env.ALZA_OAUTH_AUTHORITY ?? "https://identity.alza.cz";
      const response = await this.oauthFetch(`${authority}/.well-known/openid-configuration`, { headers: { accept: "application/json", "user-agent": "Alza/2026.15.0 (Android)", "accept-language": this.acceptLanguage, "x-correlation-id": randomUUID(), "Balancer-Guid": this.visitorId } });
      if (!response.ok) {
-@@ -253,6 +308,7 @@ export class MobileApi {
+@@ -253,6 +316,7 @@ export class MobileApi {
        // discovery are the authorize and token endpoints, and both callers already carry
        // the APK defaults. Throwing here made those fallbacks unreachable, so a
        // challenged discovery GET killed the whole flow instead of degrading.
@@ -120,7 +128,11 @@ index 5e993e8..4243e98 100644
        log.warn("OAuth discovery failed; falling back to APK default endpoints", { status: response.status });
        return {};
      }
-@@ -327,6 +383,9 @@ export class MobileApi {
+@@ -324,9 +388,13 @@ export class MobileApi {
+     if (!res.ok) throw new Error(`OAuth token exchange failed with HTTP ${res.status}`);
+     const json = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
+     if (!json.access_token) throw new Error("OAuth response did not contain an access token");
++    this.sessionGeneration++; // invalidates every refresh still in flight
      this.accessToken = json.access_token;
      this.refreshToken = json.refresh_token;
      this.accessTokenExpiresAt = expiryFrom(json.access_token, json.expires_in);
@@ -130,7 +142,7 @@ index 5e993e8..4243e98 100644
      // A new in-process sign-in (possibly another account) is not written over the
      // token store this process loaded; only that store's own session is persisted.
      // ALZA_PERSIST_SIGNIN=1 opts in: the operator signs in through this process (e.g.
-@@ -335,6 +394,7 @@ export class MobileApi {
+@@ -335,6 +403,7 @@ export class MobileApi {
      this.pendingOAuth = undefined;
      this.pendingCodeVerifier = undefined;
      await this.persistTokens(json.expires_in);
@@ -138,15 +150,35 @@ index 5e993e8..4243e98 100644
      return { authenticated: true, expiresIn: json.expires_in };
    }
  
-@@ -352,6 +412,7 @@ export class MobileApi {
+@@ -342,7 +411,8 @@ export class MobileApi {
+    * so parallel 401s spend the refresh token once (it may be one-time-use). */
+   async refreshAccessToken(): Promise<boolean> {
+     if (!this.refreshing) {
+-      this.refreshing = this.doRefreshAccessToken().finally(() => { this.refreshing = undefined; });
++      const refreshing = this.doRefreshAccessToken().finally(() => { if (this.refreshing === refreshing) this.refreshing = undefined; });
++      this.refreshing = refreshing;
+     }
+     return this.refreshing;
+   }
+@@ -350,12 +420,14 @@ export class MobileApi {
+   private async doRefreshAccessToken(): Promise<boolean> {
+     const used = this.refreshToken;
      if (!used) return false;
-     const ok = await this.redeemRefreshToken(used);
-     this.failedRefreshToken = ok ? undefined : used;
+-    const ok = await this.redeemRefreshToken(used);
+-    this.failedRefreshToken = ok ? undefined : used;
++    const generation = this.sessionGeneration;
++    const ok = await this.redeemRefreshToken(used, generation);
++    if (generation === this.sessionGeneration) this.failedRefreshToken = ok ? undefined : used;
 +    // Only a rejection spends the token for good; a transient failure stays retriable by the timer.
      return ok;
    }
  
-@@ -364,14 +425,36 @@ export class MobileApi {
+-  private async redeemRefreshToken(refreshToken: string): Promise<boolean> {
++  private async redeemRefreshToken(refreshToken: string, generation: number): Promise<boolean> {
+     const discovery = await this.discovery();
+     const tokenEndpoint = discovery.token_endpoint ?? "https://identity.alza.cz/connect/token";
+     const body = new URLSearchParams({
+@@ -364,14 +436,37 @@ export class MobileApi {
        refresh_token: refreshToken,
        ...(MobileApi.clientSecret() ? { client_secret: MobileApi.clientSecret()! } : {}),
      });
@@ -156,7 +188,7 @@ index 5e993e8..4243e98 100644
 +    try {
 +      res = await this.oauthFetch(tokenEndpoint, { method: "POST", headers: this.mobileHeaders({ "content-type": "application/x-www-form-urlencoded", accept: "application/json" }), body: body.toString() });
 +    } catch (err) {
-+      await this.recordRefreshFailure("error", undefined, String(err));
++      await this.recordRefreshFailure(generation, "error", undefined, String(err));
 +      throw err;
 +    }
 +    if (!res.ok) {
@@ -167,15 +199,16 @@ index 5e993e8..4243e98 100644
 +      } catch { /* e.g. a Cloudflare HTML challenge */ }
 +      // 400/401 = Alza rejected this refresh token (expired, revoked, already used);
 +      // anything else (403 challenge, 5xx, …) says nothing about the token itself.
-+      await this.recordRefreshFailure(res.status === 400 || res.status === 401 ? "rejected" : "error", res.status, code || `HTTP ${res.status}`);
++      await this.recordRefreshFailure(generation, res.status === 400 || res.status === 401 ? "rejected" : "error", res.status, code || `HTTP ${res.status}`);
 +      return false;
 +    }
      const json = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
 -    if (!json.access_token) return false;
 +    if (!json.access_token) {
-+      await this.recordRefreshFailure("error", res.status, "no access_token in the refresh response");
++      await this.recordRefreshFailure(generation, "error", res.status, "no access_token in the refresh response");
 +      return false;
 +    }
++    if (generation !== this.sessionGeneration) return false; // signed in again meanwhile: drop this result
      this.accessToken = json.access_token;
      this.refreshToken = json.refresh_token ?? this.refreshToken;
      this.accessTokenExpiresAt = expiryFrom(json.access_token, json.expires_in);
@@ -186,7 +219,7 @@ index 5e993e8..4243e98 100644
      return true;
    }
  
-@@ -1196,10 +1279,21 @@ interface StoredTokens {
+@@ -1196,10 +1291,21 @@ interface StoredTokens {
    expires_in?: number | null;
    /** ISO timestamp (scripts/alza-auth-*) of when the access token was issued. */
    obtained_at?: string;
@@ -222,10 +255,10 @@ index b3c4705..da15b3f 100644
    const mobileAccount = new MobileAccount(mobileApi, opts.allowedMutationActions ?? parseMutationActionsAllowEnv(process.env.ALZA_MUTATION_ACTIONS_ALLOW));
 diff --git a/test/token-auto-refresh.test.ts b/test/token-auto-refresh.test.ts
 new file mode 100644
-index 0000000..f3b20e5
+index 0000000..b704b1f
 --- /dev/null
 +++ b/test/token-auto-refresh.test.ts
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,263 @@
 +import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 +import { tmpdir } from "node:os";
 +import path from "node:path";
@@ -395,5 +428,97 @@ index 0000000..f3b20e5
 +    for (let i = 0; i < 3; i++) await advance(api, sec(LIFETIME_S * 0.8 + 10));
 +    expect(alza.state.tokenCalls).toBe(3);
 +    expect(alza.state.discoveryCalls).toBe(1);
++  });
++
++  describe("a refresh that was in flight when another account signed in", () => {
++    /** Alza stub whose refresh_token response is held back until `release()`; sign-in (authorization_code) answers at once with account B. */
++    function gatedAlza(refreshOutcome: { status: number; body: unknown } | "ok") {
++      let release!: () => void;
++      const gate = new Promise<void>((resolve) => { release = resolve; });
++      const state = { refreshStarted: false, refreshCalls: 0 };
++      const httpFetch: HttpFetch = async (url, init) => {
++        if (url.includes("openid-configuration")) return reply(403, "<html>challenge</html>");
++        if (!url.endsWith("/connect/token")) return reply(404, {});
++        const form = new URLSearchParams(String(init.body));
++        if (form.get("grant_type") === "authorization_code") {
++          return reply(200, { access_token: jwt("account-B", LIFETIME_S), refresh_token: "rt-B", expires_in: LIFETIME_S });
++        }
++        state.refreshStarted = true;
++        state.refreshCalls++;
++        await gate;
++        if (refreshOutcome !== "ok") return reply(refreshOutcome.status, refreshOutcome.body);
++        return reply(200, { access_token: jwt("account-A-late", LIFETIME_S), refresh_token: "rt-A-late", expires_in: LIFETIME_S });
++      };
++      return { state, httpFetch, release: () => release() };
++    }
++
++    async function signInAsB(api: MobileApi): Promise<void> {
++      const { state } = await api.startOAuth();
++      await api.exchangeOAuthCode(`alza://identity?code=c&state=${state}`);
++    }
++
++    /** Account A (tokens.json) starts a background refresh; account B signs in while it is still in flight. */
++    async function startRefreshThenSignIn(refreshOutcome: { status: number; body: unknown } | "ok") {
++      const alza = gatedAlza(refreshOutcome);
++      const api = new MobileApi({ baseUrl: "https://alza.test", httpFetch: alza.httpFetch, autoRefresh: true });
++      await vi.advanceTimersByTimeAsync(sec(LIFETIME_S * 0.8 + 1));
++      expect(alza.state.refreshStarted).toBe(true);
++      await signInAsB(api);
++      return { alza, api };
++    }
++    const sessionOf = (api: MobileApi) => api as unknown as { accessToken?: string; refreshToken?: string };
++    const subOf = (token?: string) => JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString()).sub;
++
++    it("does not overwrite the new account in memory or in tokens.json when the old refresh succeeds late", async () => {
++      vi.stubEnv("ALZA_PERSIST_SIGNIN", "1");
++      const { alza, api } = await startRefreshThenSignIn("ok");
++      expect(subOf(stored().access_token)).toBe("account-B");
++
++      alza.release();
++      await advance(api, 0);
++
++      expect(subOf(sessionOf(api).accessToken)).toBe("account-B");
++      expect(sessionOf(api).refreshToken).toBe("rt-B");
++      expect(subOf(stored().access_token)).toBe("account-B");
++      expect(stored().refresh_token).toBe("rt-B");
++      expect(readdirSync(dir)).toEqual(["tokens.json"]);
++    });
++
++    it("does not write the old account to the token store when sign-in is not persisted", async () => {
++      const { alza, api } = await startRefreshThenSignIn("ok");
++      const before = readFileSync(file, "utf8");
++      alza.release();
++      await advance(api, 0);
++      expect(subOf(sessionOf(api).accessToken)).toBe("account-B");
++      expect(readFileSync(file, "utf8")).toBe(before);
++    });
++
++    it("ignores a late rejection of the old refresh token: no error recorded for, or refresh disabled on, the new account", async () => {
++      vi.stubEnv("ALZA_PERSIST_SIGNIN", "1");
++      vi.spyOn(process.stderr, "write").mockImplementation(() => true);
++      const { alza, api } = await startRefreshThenSignIn({ status: 400, body: { error: "invalid_grant" } });
++      alza.release();
++      await advance(api, 0);
++
++      expect(stored().last_refresh_error).toBeUndefined();
++      expect(subOf(stored().access_token)).toBe("account-B");
++      expect((api as unknown as { lastRefreshError?: unknown }).lastRefreshError).toBeUndefined();
++      // The new account is still scheduled for its own background refresh.
++      expect((api as unknown as { refreshTimer?: unknown }).refreshTimer).toBeDefined();
++    });
++
++    it("lets a later sign-in win when the old refresh finishes first", async () => {
++      vi.stubEnv("ALZA_PERSIST_SIGNIN", "1");
++      const alza = gatedAlza("ok");
++      const api = new MobileApi({ baseUrl: "https://alza.test", httpFetch: alza.httpFetch, autoRefresh: true });
++      await vi.advanceTimersByTimeAsync(sec(LIFETIME_S * 0.8 + 1));
++      alza.release();
++      await advance(api, 0);
++      expect(subOf(stored().access_token)).toBe("account-A-late");
++      await signInAsB(api);
++      await advance(api, 0);
++      expect(subOf(sessionOf(api).accessToken)).toBe("account-B");
++      expect(subOf(stored().access_token)).toBe("account-B");
++    });
 +  });
 +});
