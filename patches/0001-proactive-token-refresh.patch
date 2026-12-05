@@ -1,5 +1,5 @@
 diff --git a/src/infra/mobile-api.ts b/src/infra/mobile-api.ts
-index 5e993e8..08ea30d 100644
+index 5e993e8..e59b984 100644
 --- a/src/infra/mobile-api.ts
 +++ b/src/infra/mobile-api.ts
 @@ -48,6 +48,13 @@ export interface MobileApiOptions {
@@ -78,12 +78,19 @@ index 5e993e8..08ea30d 100644
    }
  
    /** Read an OAuth token stored by `scripts/alza-auth-login*` (ALZA_TOKEN_FILE, default ~/.alza-mcp/tokens.json).
-@@ -176,22 +231,29 @@ export class MobileApi {
+@@ -174,24 +229,35 @@ export class MobileApi {
+   /** Write refreshed tokens back to the store they were loaded from, so a restart
+    * does not begin with an expired access token (or a spent refresh token, if the
     * IdP rotates it). Atomic: a temp file created 0600 in the same directory is
-    * renamed over the store. Other fields in the store (scope, token_type, …) are
-    * kept. Failures are logged, never thrown — the in-memory session still works. */
+-   * renamed over the store. Other fields in the store (scope, token_type, …) are
+-   * kept. Failures are logged, never thrown — the in-memory session still works. */
 -  private persistTokens(expiresIn: number | undefined): Promise<void> {
-+  private persistTokens(expiresIn: number | undefined, refreshError?: StoredRefreshError, tokensChanged = true): Promise<void> {
++   * renamed over the store. Every token field is written from the session in memory
++   * and dropped from the store when memory has no counterpart (a sign-in response
++   * without refresh_token must not leave the previous account's one behind). A
++   * sign-in (`replaceSession`) also drops the other fields (scope, token_type, …) of
++   * the previous session; only the device's visitor_id survives. Failures are logged, never thrown — the in-memory session still works. */
++  private persistTokens(expiresIn: number | undefined, refreshError?: StoredRefreshError, tokensChanged = true, replaceSession = false): Promise<void> {
      const file = this.tokenFile;
      if (!file || !this.accessToken) return Promise.resolve();
 -    const update: StoredTokens = {
@@ -107,12 +114,13 @@ index 5e993e8..08ea30d 100644
          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed as Record<string, unknown>;
        } catch { /* missing or unreadable store — write a fresh one */ }
 -      const next = { ...existing, ...update, visitor_id: typeof existing.visitor_id === "string" ? existing.visitor_id : this.visitorId };
-+      const next: Record<string, unknown> = { ...existing, ...update, visitor_id: typeof existing.visitor_id === "string" ? existing.visitor_id : this.visitorId };
++      const kept = replaceSession ? {} : Object.fromEntries(Object.entries(existing).filter(([key]) => !tokensChanged || !SESSION_TOKEN_FIELDS.includes(key)));
++      const next: Record<string, unknown> = { ...kept, ...update, visitor_id: typeof existing.visitor_id === "string" ? existing.visitor_id : this.visitorId };
 +      if (refreshError) next.last_refresh_error = refreshError; else delete next.last_refresh_error;
        await mkdir(dirname(file), { recursive: true, mode: 0o700 });
        const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
        try {
-@@ -246,6 +308,7 @@ export class MobileApi {
+@@ -246,6 +312,7 @@ export class MobileApi {
  
    async discovery(): Promise<OidcDiscovery> {
      if (this.oidc) return this.oidc;
@@ -120,7 +128,7 @@ index 5e993e8..08ea30d 100644
      const authority = process.env.ALZA_OAUTH_AUTHORITY ?? "https://identity.alza.cz";
      const response = await this.oauthFetch(`${authority}/.well-known/openid-configuration`, { headers: { accept: "application/json", "user-agent": "Alza/2026.15.0 (Android)", "accept-language": this.acceptLanguage, "x-correlation-id": randomUUID(), "Balancer-Guid": this.visitorId } });
      if (!response.ok) {
-@@ -253,6 +316,7 @@ export class MobileApi {
+@@ -253,6 +320,7 @@ export class MobileApi {
        // discovery are the authorize and token endpoints, and both callers already carry
        // the APK defaults. Throwing here made those fallbacks unreachable, so a
        // challenged discovery GET killed the whole flow instead of degrading.
@@ -128,7 +136,7 @@ index 5e993e8..08ea30d 100644
        log.warn("OAuth discovery failed; falling back to APK default endpoints", { status: response.status });
        return {};
      }
-@@ -324,9 +388,13 @@ export class MobileApi {
+@@ -324,9 +392,13 @@ export class MobileApi {
      if (!res.ok) throw new Error(`OAuth token exchange failed with HTTP ${res.status}`);
      const json = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
      if (!json.access_token) throw new Error("OAuth response did not contain an access token");
@@ -142,15 +150,17 @@ index 5e993e8..08ea30d 100644
      // A new in-process sign-in (possibly another account) is not written over the
      // token store this process loaded; only that store's own session is persisted.
      // ALZA_PERSIST_SIGNIN=1 opts in: the operator signs in through this process (e.g.
-@@ -335,6 +403,7 @@ export class MobileApi {
+@@ -334,7 +406,8 @@ export class MobileApi {
+     this.tokenFile = process.env.ALZA_PERSIST_SIGNIN === "1" ? MobileApi.tokenStorePath() : undefined;
      this.pendingOAuth = undefined;
      this.pendingCodeVerifier = undefined;
-     await this.persistTokens(json.expires_in);
+-    await this.persistTokens(json.expires_in);
++    await this.persistTokens(json.expires_in, undefined, true, true);
 +    this.scheduleRefresh();
      return { authenticated: true, expiresIn: json.expires_in };
    }
  
-@@ -342,7 +411,8 @@ export class MobileApi {
+@@ -342,7 +415,8 @@ export class MobileApi {
     * so parallel 401s spend the refresh token once (it may be one-time-use). */
    async refreshAccessToken(): Promise<boolean> {
      if (!this.refreshing) {
@@ -160,7 +170,7 @@ index 5e993e8..08ea30d 100644
      }
      return this.refreshing;
    }
-@@ -350,12 +420,14 @@ export class MobileApi {
+@@ -350,12 +424,14 @@ export class MobileApi {
    private async doRefreshAccessToken(): Promise<boolean> {
      const used = this.refreshToken;
      if (!used) return false;
@@ -178,7 +188,7 @@ index 5e993e8..08ea30d 100644
      const discovery = await this.discovery();
      const tokenEndpoint = discovery.token_endpoint ?? "https://identity.alza.cz/connect/token";
      const body = new URLSearchParams({
-@@ -364,14 +436,37 @@ export class MobileApi {
+@@ -364,14 +440,37 @@ export class MobileApi {
        refresh_token: refreshToken,
        ...(MobileApi.clientSecret() ? { client_secret: MobileApi.clientSecret()! } : {}),
      });
@@ -219,7 +229,7 @@ index 5e993e8..08ea30d 100644
      return true;
    }
  
-@@ -1196,10 +1291,21 @@ interface StoredTokens {
+@@ -1196,10 +1295,23 @@ interface StoredTokens {
    expires_in?: number | null;
    /** ISO timestamp (scripts/alza-auth-*) of when the access token was issued. */
    obtained_at?: string;
@@ -231,6 +241,8 @@ index 5e993e8..08ea30d 100644
 +/** Last failed refresh: `rejected` = Alza refused the refresh token, `error` = anything else. */
 +interface StoredRefreshError { at: string; kind: "rejected" | "error"; status?: number }
 +
++/** Store fields that belong to one token session; rewritten together from memory, never merged. */
++const SESSION_TOKEN_FIELDS = ["access_token", "refresh_token", "expires_in", "expires_at", "obtained_at"];
  /** Refresh this long before the access token's real expiry. */
  const TOKEN_EXPIRY_SKEW_MS = 60_000;
 +/** Background refresh fires after this fraction of the access token's lifetime. */
@@ -255,10 +267,10 @@ index b3c4705..da15b3f 100644
    const mobileAccount = new MobileAccount(mobileApi, opts.allowedMutationActions ?? parseMutationActionsAllowEnv(process.env.ALZA_MUTATION_ACTIONS_ALLOW));
 diff --git a/test/token-auto-refresh.test.ts b/test/token-auto-refresh.test.ts
 new file mode 100644
-index 0000000..b704b1f
+index 0000000..453b71c
 --- /dev/null
 +++ b/test/token-auto-refresh.test.ts
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,316 @@
 +import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 +import { tmpdir } from "node:os";
 +import path from "node:path";
@@ -519,6 +531,59 @@ index 0000000..b704b1f
 +      await advance(api, 0);
 +      expect(subOf(sessionOf(api).accessToken)).toBe("account-B");
 +      expect(subOf(stored().access_token)).toBe("account-B");
++    });
++  });
++
++  describe("persisted tokens never mix two sessions", () => {
++    const subOf = (token?: string) => JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString()).sub;
++    const internals = (api: MobileApi) => api as unknown as { accessToken?: string; refreshToken?: string };
++    /** Account B signs in; Alza's answer carries neither a refresh_token nor expires_in. */
++    const signInAsBWithoutRefreshToken = async (api: MobileApi) => {
++      const { state } = await api.startOAuth();
++      await api.exchangeOAuthCode(`alza://identity?code=c&state=${state}`);
++    };
++    const alzaB = (): HttpFetch => async (url) => {
++      if (url.includes("openid-configuration")) return reply(403, "<html>challenge</html>");
++      if (url.endsWith("/connect/token")) return reply(200, { access_token: jwt("account-B", LIFETIME_S) });
++      return reply(404, {});
++    };
++
++    it("a sign-in whose response has no refresh_token leaves nothing of the previous account in tokens.json or after a restart", async () => {
++      vi.stubEnv("ALZA_PERSIST_SIGNIN", "1");
++      writeFileSync(file, JSON.stringify({ ...stored(), scope: "scope-of-A", token_type: "Bearer-A", expires_at: "2026-11-12T08:20:00.000Z", last_refresh_error: { at: "x", kind: "error" } }));
++      const api = new MobileApi({ baseUrl: "https://alza.test", httpFetch: alzaB(), autoRefresh: true });
++      expect(internals(api).refreshToken).toBe("rt-0");
++
++      await signInAsBWithoutRefreshToken(api);
++
++      const onDisk = stored();
++      expect(subOf(onDisk.access_token)).toBe("account-B");
++      expect(onDisk).not.toHaveProperty("refresh_token");
++      expect(onDisk).not.toHaveProperty("scope");
++      expect(onDisk).not.toHaveProperty("token_type");
++      expect(onDisk).not.toHaveProperty("last_refresh_error");
++      expect(onDisk.expires_in).toBeUndefined();
++      expect(JSON.stringify(onDisk)).not.toContain("rt-0");
++      expect(onDisk.visitor_id).toBe("v-1"); // the device id is not an account value
++
++      // Restart: every loaded token belongs to account B.
++      const restarted = new MobileApi({ baseUrl: "https://alza.test", httpFetch: alzaB(), autoRefresh: true });
++      expect(subOf(internals(restarted).accessToken)).toBe("account-B");
++      expect(internals(restarted).refreshToken).toBeUndefined();
++    });
++
++    it("a refresh rewrites every token field from the session in memory, not from whatever the store holds", async () => {
++      const alza = fakeAlza();
++      const api = new MobileApi({ baseUrl: "https://alza.test", httpFetch: alza.httpFetch, autoRefresh: true });
++      // Another process replaces the store with a different account's tokens.
++      writeFileSync(file, JSON.stringify({ access_token: jwt("account-X", 10), refresh_token: "rt-X", expires_in: 1, scope: "scope-of-X", visitor_id: "v-1" }));
++
++      await advance(api, sec(LIFETIME_S * 0.8 + 1));
++
++      const onDisk = stored();
++      expect(subOf(onDisk.access_token)).toBe("at-1");
++      expect(onDisk.refresh_token).toBe("rt-1");
++      expect(onDisk.expires_in).toBe(LIFETIME_S);
 +    });
 +  });
 +});
