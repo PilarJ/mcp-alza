@@ -8,6 +8,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch "$ALZA_REF" "$ALZA_REPO" /opt/alza
+# Local fixes to the upstream token refresh (see patches/). git apply fails
+# the build when a patch no longer fits, e.g. after bumping ALZA_REF.
+COPY patches /tmp/patches
+RUN set -e; for p in /tmp/patches/*.patch; do git -C /opt/alza apply --verbose "$p"; done; rm -rf /tmp/patches
 WORKDIR /opt/alza
 # Postinstall would download Chromium and build a curl_cffi venv; both are
 # done below, where they end up in the final image.

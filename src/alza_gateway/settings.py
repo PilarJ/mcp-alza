@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     # Guards the one-time /alza/login sign-in page. Empty disables the page.
     setup_token: str = Field(default="", alias="SETUP_TOKEN")
 
+    # Header token (X-Health-Token) for GET /health/auth. Empty: the endpoint answers 503.
+    health_token: str = Field(default="", alias="HEALTH_TOKEN")
+
     # --- The Alza MCP server, run as a child process over stdio. ---
     alza_command: str = Field(default="node", alias="ALZA_COMMAND")
     alza_entrypoint: str = Field(default="/opt/alza/dist/index.js", alias="ALZA_ENTRYPOINT")

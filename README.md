@@ -90,9 +90,41 @@ Without step 3 the catalog works and the basket, watchdogs and orders do not;
 | `ALLOWED_GITHUB_LOGINS` | Comma-separated GitHub logins allowed in. |
 | `JWT_SIGNING_KEY` | Stable key for the tokens issued to clients; without it every restart signs them out. `python -c "import secrets; print(secrets.token_urlsafe(48))"` |
 | `SETUP_TOKEN` | Guards `/alza/login`. Any long random string; empty disables the page. |
+| `HEALTH_TOKEN` | Guards `GET /health/auth` (header `X-Health-Token`). Any long random string; empty makes the endpoint answer 503. |
+| `ALZA_AUTO_REFRESH` | `0` turns off the background token refresh (default on). |
 | `ALZA_BASE_URL` | Storefront, default `https://www.alza.cz`. |
 | `ALZA_PROXY_URL` | Optional proxy for Alza traffic, if Cloudflare challenges the host's IP. |
 | `DATA_DIR` | Default `/data`: `tokens.json` (Alza) and `fastmcp/` (client registrations). |
+
+## Keeping the Alza session alive
+
+The Alza access token lives 90 minutes (`expires_in` 5400). The Alza server
+refreshes it in the background at ~80 % of that, not only when a call finds it
+expired, and rewrites `/data/tokens.json` atomically each time. A failed
+refresh is logged at `error` level (reason and HTTP status, never a token) and
+recorded in `tokens.json` as `last_refresh_error`. A refresh that Alza rejects
+(HTTP 400/401) is not retried; other failures (e.g. a Cloudflare 403) are retried
+every 5 minutes. This is a patch on the pinned upstream release:
+[`patches/`](patches/), applied by the `Dockerfile` (the build fails if it no
+longer fits). Test it against a fresh checkout with `scripts/test-upstream-patch.sh`.
+
+### `GET /health/auth`
+
+For an uptime monitor. Send `X-Health-Token: <HEALTH_TOKEN>`:
+
+| Response | Meaning |
+|---|---|
+| `200` `{"status":"auth_ok"}` | The Alza session is valid. |
+| `503` `{"status":"auth_expired"}` | Signed out, or Alza rejected the refresh token: sign in again at `/alza/login`. |
+| `503` `{"status":"auth_error"}` | Refresh is failing or not happening, the store is unreadable, or `HEALTH_TOKEN` is unset. |
+| `401` | Missing or wrong `X-Health-Token`. |
+
+It reads `tokens.json` and never calls Alza; the answer is cached for 60 s. The
+body holds no tokens, account names or upstream error text.
+
+```sh
+curl -H "X-Health-Token: $HEALTH_TOKEN" https://<BASE_URL>/health/auth
+```
 
 Give the container `shm_size: 512m`; Chromium crashes with Docker's default
 64 MB `/dev/shm`.
