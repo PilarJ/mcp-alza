@@ -1,0 +1,46 @@
+name: test
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: echo "revision ${{ github.sha }}"
+      - run: pip install -e ".[test]"
+      # Includes tests/test_health.py (GET /health/auth).
+      - run: pytest -v
+
+  upstream-patch:
+    # Same steps as scripts/test-upstream-patch.sh, but with the verbose
+    # reporter so the log names every test (session-renewal regression).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: echo "revision ${{ github.sha }}"
+      - name: Fetch pinned upstream and apply patches
+        run: |
+          ref=$(sed -n 's/^ARG ALZA_REF=//p' Dockerfile)
+          git clone --quiet --depth 1 --branch "$ref" https://github.com/lukabudik/alza-mcp-community.git "$RUNNER_TEMP/alza"
+          for p in patches/*.patch; do git -C "$RUNNER_TEMP/alza" apply --verbose "$GITHUB_WORKSPACE/$p"; done
+      - name: Install, typecheck, test
+        working-directory: ${{ runner.temp }}/alza
+        env:
+          ALZA_MCP_SKIP_INSTALL: "1"
+          ALZA_MCP_SKIP_VENV: "1"
+        run: |
+          npm ci --no-audit --no-fund --ignore-scripts
+          npx tsc --noEmit
+          npx vitest run --reporter=verbose
