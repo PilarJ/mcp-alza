@@ -10,7 +10,7 @@ from fastmcp.client.transports import StdioTransport
 from fastmcp.server import create_proxy
 from fastmcp.server.auth.providers.github import GitHubProvider
 
-from . import login, policy
+from . import health, login, policy
 from .middleware import GitHubAllowlistMiddleware, ToolPolicyMiddleware
 from .settings import Settings, load_settings
 
@@ -70,6 +70,7 @@ def build_server(settings: Settings, alza: Client):
     mcp.add_middleware(GitHubAllowlistMiddleware(settings.allowed_github_logins))
     mcp.add_middleware(ToolPolicyMiddleware())
     login.register(mcp, alza, settings)
+    health.register(mcp, settings)
     return mcp
 
 
