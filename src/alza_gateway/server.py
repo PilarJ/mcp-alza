@@ -11,7 +11,7 @@ from fastmcp.client.transports import StdioTransport
 from fastmcp.server import create_proxy
 from fastmcp.server.auth.providers.github import GitHubProvider
 
-from . import external_auth, login, policy
+from . import external_auth, health, login, policy
 from .middleware import GitHubAllowlistMiddleware, ToolPolicyMiddleware
 from .settings import Settings, load_settings
 
@@ -80,6 +80,7 @@ def build_server(
     mcp.add_middleware(allowlist)
     mcp.add_middleware(ToolPolicyMiddleware())
     login.register(mcp, alza, settings)
+    health.register(mcp, settings)
     return mcp
 
 
