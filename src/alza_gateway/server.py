@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 import os
 
+import httpx
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from fastmcp.server import create_proxy
 from fastmcp.server.auth.providers.github import GitHubProvider
 
-from . import health, login, policy
+from . import external_auth, health, login, policy
 from .middleware import GitHubAllowlistMiddleware, ToolPolicyMiddleware
 from .settings import Settings, load_settings
 
@@ -57,17 +58,26 @@ async def connect_alza(settings: Settings) -> Client:
     return client
 
 
-def build_server(settings: Settings, alza: Client):
-    auth = GitHubProvider(
-        client_id=settings.github_client_id,
-        client_secret=settings.github_client_secret,
-        base_url=settings.base_url,
-        # Without a stable key, restarting the container invalidates every
-        # token FastMCP has issued and all clients must sign in again.
-        jwt_signing_key=settings.jwt_signing_key,
-    )
+def build_server(
+    settings: Settings, alza: Client, http_client: httpx.AsyncClient | None = None
+):
+    if settings.auth_mode == "external":
+        auth = external_auth.build_auth(
+            settings.auth_issuer, settings.base_url, "alza", http_client
+        )
+        allowlist = external_auth.SubjectAllowlistMiddleware(settings.allowed_subjects)
+    else:
+        auth = GitHubProvider(
+            client_id=settings.github_client_id,
+            client_secret=settings.github_client_secret,
+            base_url=settings.base_url,
+            # Without a stable key, restarting the container invalidates every
+            # token FastMCP has issued and all clients must sign in again.
+            jwt_signing_key=settings.jwt_signing_key,
+        )
+        allowlist = GitHubAllowlistMiddleware(settings.allowed_github_logins)
     mcp = create_proxy(alza, name="alza", auth=auth)
-    mcp.add_middleware(GitHubAllowlistMiddleware(settings.allowed_github_logins))
+    mcp.add_middleware(allowlist)
     mcp.add_middleware(ToolPolicyMiddleware())
     login.register(mcp, alza, settings)
     health.register(mcp, settings)
@@ -90,7 +100,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = load_settings()
 
-    if not settings.allowed_github_logins:
+    if settings.auth_mode == "proxy" and not settings.allowed_github_logins:
         # Fail loudly rather than hand the Alza account to any GitHub account.
         raise SystemExit(
             "ALLOWED_GITHUB_LOGINS is empty. Set it to the GitHub logins that may "
