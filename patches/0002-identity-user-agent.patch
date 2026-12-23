@@ -1,0 +1,70 @@
+diff --git a/src/infra/mobile-api.ts b/src/infra/mobile-api.ts
+index e59b984..5fef4a8 100644
+--- a/src/infra/mobile-api.ts
++++ b/src/infra/mobile-api.ts
+@@ -294,6 +294,9 @@ export class MobileApi {
+     } else if (init.headers) {
+       Object.assign(headers, init.headers);
+     }
++    // The transport looks like Chrome and sends Chrome's own user-agent. With the Android
++    // one on top, identity.alza.cz answers every request with a Cloudflare challenge (403).
++    for (const name of Object.keys(headers)) if (name.toLowerCase() === "user-agent") delete headers[name];
+     try {
+       const res = await this.httpFetch(url, { method: init.method ?? "GET", headers, body: init.body ?? null });
+       const text = await res.text();
+diff --git a/test/oauth-user-agent.test.ts b/test/oauth-user-agent.test.ts
+new file mode 100644
+index 0000000..e4ef44c
+--- /dev/null
++++ b/test/oauth-user-agent.test.ts
+@@ -0,0 +1,50 @@
++import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import path from "node:path";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { MobileApi, type HttpFetch } from "../src/infra/mobile-api.js";
++
++/** Like identity.alza.cz: a user-agent other than the transport's own gets Cloudflare's 403. */
++function identityServer() {
++  const answered: string[] = [];
++  const httpFetch: HttpFetch = async (url, init) => {
++    const path = new URL(url).pathname;
++    if (Object.keys(init.headers ?? {}).some((name) => name.toLowerCase() === "user-agent")) {
++      return { status: 403, text: async () => "<html>challenge</html>" };
++    }
++    answered.push(path);
++    const body = path === "/connect/token"
++      ? { access_token: "at-1", refresh_token: "rt-1", expires_in: 5400 }
++      : { token_endpoint: "https://identity.alza.cz/connect/token" };
++    return { status: 200, text: async () => JSON.stringify(body) };
++  };
++  return { answered, httpFetch };
++}
++
++describe("identity server requests over the Chrome transport", () => {
++  let dir: string;
++  beforeEach(() => {
++    dir = mkdtempSync(path.join(tmpdir(), "alza-oauth-ua-"));
++    const file = path.join(dir, "tokens.json");
++    vi.stubEnv("ALZA_TOKEN_FILE", file);
++    writeFileSync(file, JSON.stringify({ access_token: "at-0", refresh_token: "rt-0" }));
++  });
++  afterEach(() => {
++    vi.unstubAllEnvs();
++    rmSync(dir, { recursive: true, force: true });
++  });
++
++  it("discovery and refresh are not challenged", async () => {
++    const { answered, httpFetch } = identityServer();
++    const api = new MobileApi({ baseUrl: "https://alza.test", httpFetch });
++    expect(await api.refreshAccessToken()).toBe(true);
++    expect(answered).toEqual(["/.well-known/openid-configuration", "/connect/token"]);
++  });
++
++  it("the sign-in code exchange is not challenged", async () => {
++    const { httpFetch } = identityServer();
++    const api = new MobileApi({ baseUrl: "https://alza.test", httpFetch, loadTokenFile: false });
++    const { state } = await api.startOAuth();
++    expect(await api.exchangeOAuthCode("code", state)).toMatchObject({ authenticated: true });
++  });
++});
