@@ -129,6 +129,10 @@ every 5 minutes. This is a patch on the pinned upstream release:
 [`patches/`](patches/), applied by the `Dockerfile` (the build fails if it no
 longer fits). Test it against a fresh checkout with `scripts/test-upstream-patch.sh`.
 
+A second patch drops the Android user-agent from requests to
+`identity.alza.cz`: they go through a transport that looks like Chrome, and
+Cloudflare answers the mismatch with 403.
+
 ### `GET /health/auth`
 
 For an uptime monitor. Send `X-Health-Token: <HEALTH_TOKEN>`:
